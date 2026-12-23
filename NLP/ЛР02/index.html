@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Наївний баєсів класифікатор</title>
+<style>
+  body { font-family: Arial, sans-serif; max-width: 720px; margin: 0 auto; padding: 24px 16px; color: #222; line-height: 1.5; }
+  h1 { font-size: 26px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 18px; margin: 28px 0 8px; }
+  label { display: block; font-weight: bold; margin: 20px 0 6px; }
+  textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 10px; border: 1px solid #888; border-radius: 6px; resize: vertical; }
+  button { font: inherit; cursor: pointer; border-radius: 6px; }
+  #run { margin-top: 10px; padding: 10px 18px; border: 0; background: #1f5fbf; color: #fff; }
+  #run:disabled { background: #999; cursor: default; }
+  .example { display: block; width: 100%; text-align: left; margin: 6px 0; padding: 8px 10px; border: 1px solid #ccc; background: #f6f6f6; color: #222; overflow-wrap: anywhere; }
+  #result { margin: 20px 0 0; padding: 12px 14px; border-left: 5px solid #999; background: #f6f6f6; font-size: 20px; font-weight: bold; }
+  #result.pos { border-color: #1f5fbf; }
+  #result.neg { border-color: #c44a12; }
+  #details { margin: 8px 0; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; overflow-wrap: anywhere; }
+  td:last-child, th:last-child { text-align: right; }
+  .note { color: #555; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>Наївний баєсів класифікатор</h1>
+<p>Сторінка визначає тональність твіту англійською мовою. Модель навчена в Python на 8000 твітах з корпусу twitter_samples.</p>
+
+<label for="tweetInput">Текст твіту</label>
+<textarea id="tweetInput" rows="4">I am happy because I am learning :)</textarea>
+<button id="run" disabled>Визначити тональність</button>
+
+<div aria-live="polite">
+  <p id="result" hidden></p>
+  <p id="details"></p>
+</div>
+<table id="words" hidden>
+  <thead><tr><th>Слово після обробки</th><th>Внесок у суму</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<h2>Приклади</h2>
+<div id="examples"></div>
+
+<p class="note">Сума більша за 0 означає позитивну тональність, менша за 0 - негативну. Слова, яких немає в словнику моделі, не враховуються.</p>
+<p class="note">Лабораторна робота № 2, Статішин Костянтин, група І-23. <a href="https://github.com/konststat-a11y/HMI/tree/main/NLP/%D0%9B%D0%A002">Код на GitHub</a></p>
+
+<script id="model-code">
+// ---------- Обробка твіту, повторює process_tweet з Python ----------
+
+// Стемер Портера, той самий варіант, що і PorterStemmer в nltk
+const IRREGULAR = {
+  sky: 'sky', skies: 'sky', dying: 'die', lying: 'lie', tying: 'tie', news: 'news',
+  innings: 'inning', inning: 'inning', outings: 'outing', outing: 'outing',
+  cannings: 'canning', canning: 'canning', howe: 'howe',
+  proceed: 'proceed', exceed: 'exceed', succeed: 'succeed'
+};
+
+// Рядок з літер c (приголосна) і v (голосна)
+function letterTypes(word) {
+  let types = '';
+  for (const ch of word) {
+    if ('aeiou'.includes(ch)) types += 'v';
+    else if (ch === 'y') types += types.endsWith('c') ? 'v' : 'c';
+    else types += 'c';
+  }
+  return types;
+}
+
+const measure = word => letterTypes(word).split('vc').length - 1;
+
+function endsCvc(word) {
+  const types = letterTypes(word);
+  return (types.endsWith('cvc') && !/[wxy]$/.test(word)) || types === 'vc';
+}
+
+// Застосовує перше правило, закінчення якого підходить
+function applyRules(word, rules, condition) {
+  for (const [suffix, replacement] of rules) {
+    if (word.endsWith(suffix)) {
+      const base = word.slice(0, word.length - suffix.length);
+      return condition(base, suffix) ? base + replacement : word;
+    }
+  }
+  return word;
+}
+
+const STEP2 = [['ational', 'ate'], ['tional', 'tion'], ['enci', 'ence'], ['anci', 'ance'], ['izer', 'ize'],
+  ['bli', 'ble'], ['alli', 'al'], ['entli', 'ent'], ['eli', 'e'], ['ousli', 'ous'], ['ization', 'ize'],
+  ['ation', 'ate'], ['ator', 'ate'], ['alism', 'al'], ['iveness', 'ive'], ['fulness', 'ful'], ['ousness', 'ous'],
+  ['aliti', 'al'], ['iviti', 'ive'], ['biliti', 'ble'], ['fulli', 'ful'], ['logi', 'log']];
+const STEP3 = [['icate', 'ic'], ['ative', ''], ['alize', 'al'], ['iciti', 'ic'], ['ical', 'ic'], ['ful', ''], ['ness', '']];
+const STEP4 = ['al', 'ance', 'ence', 'er', 'ic', 'able', 'ible', 'ant', 'ement', 'ment', 'ent', 'ion', 'ou', 'ism',
+  'ate', 'iti', 'ous', 'ive', 'ize'].map(suffix => [suffix, '']);
+
+function step1b(word) {
+  if (word.endsWith('ied')) return word.slice(0, word.length === 4 ? -1 : -2);
+  if (word.endsWith('eed')) return measure(word.slice(0, -3)) > 0 ? word.slice(0, -1) : word;
+  let base = null;
+  for (const suffix of ['ed', 'ing']) {
+    if (word.endsWith(suffix) && letterTypes(word.slice(0, -suffix.length)).includes('v')) {
+      base = word.slice(0, -suffix.length);
+      break;
+    }
+  }
+  if (base === null) return word;
+  if (/(at|bl|iz)$/.test(base)) return base + 'e';
+  const last = base.at(-1);
+  if (base.length >= 2 && last === base.at(-2) && letterTypes(base).endsWith('c')) {
+    return 'lsz'.includes(last) ? base : base.slice(0, -1);
+  }
+  return measure(base) === 1 && endsCvc(base) ? base + 'e' : base;
+}
+
+function step2(word) {
+  if (word.endsWith('alli') && measure(word.slice(0, -4)) > 0) return step2(word.slice(0, -2));
+  return applyRules(word, STEP2, (base, suffix) => measure(suffix === 'logi' ? base + 'l' : base) > 0);
+}
+
+function stem(token) {
+  let word = token.toLowerCase();
+  if (Object.hasOwn(IRREGULAR, word)) return IRREGULAR[word];
+  if (Array.from(token).length <= 2) return word;
+  // крок 1a
+  if (word.endsWith('ies')) word = word.slice(0, word.length === 4 ? -1 : -2);
+  else if (word.endsWith('sses')) word = word.slice(0, -2);
+  else if (word.endsWith('s') && !word.endsWith('ss')) word = word.slice(0, -1);
+  word = step1b(word);
+  // крок 1c
+  if (word.length > 2 && word.endsWith('y') && letterTypes(word.slice(0, -1)).endsWith('c')) word = word.slice(0, -1) + 'i';
+  word = step2(word);
+  word = applyRules(word, STEP3, base => measure(base) > 0);
+  word = applyRules(word, STEP4, (base, suffix) => measure(base) > 1 && (suffix !== 'ion' || /[st]$/.test(base)));
+  // крок 5
+  if (word.endsWith('e')) {
+    const base = word.slice(0, -1), m = measure(base);
+    if (m > 1 || (m === 1 && !endsCvc(base))) word = base;
+  }
+  if (word.endsWith('ll') && measure(word.slice(0, -1)) > 1) word = word.slice(0, -1);
+  return word;
+}
+
+// Токенізатор, правила взято з TweetTokenizer в nltk
+const W = '[\\p{L}\\p{M}\\p{Nd}\\p{Pc}]';
+const LETTER = '[\\p{L}\\p{M}]';
+const EMOTICON = String.raw`(?:[<>]?[:;=8][\-o*']?[)\](\[dDpP\/:}{@|\\]|[)\](\[dDpP\/:}{@|\\][\-o*']?[:;=8][<>]?|<\/?3)`;
+const PARENS = String.raw`\([^\s\(\)]{0,255}?\([^\s\(\)]{1,255}\)[^\s\(\)]{0,255}?\)|\([^\s]{1,255}?\)`;
+const TOKEN = new RegExp([
+  // посилання
+  String.raw`(?:https?:(?:\/{1,3}|[a-z0-9%])|[a-z0-9.\-]{1,255}[.][a-z]{2,13}\/)(?:[^\s\(\)<>\{\}\[\]]+|${PARENS})+(?:${PARENS}|[^\s\x60!\(\)\[\]\{\};:'".,<>?\u00AB\u00BB\u201C\u201D\u2018\u2019])`,
+  String.raw`(?<!@)[a-z0-9]+(?:[.\-][a-z0-9]+){0,126}[.][a-z]{2,13}(?!${W})\/?(?!@)`,
+  // телефони
+  String.raw`(?:\+?[01][ *\-.\)]*)?(?:[\(]?\p{Nd}{3}[ *\-.\)]*)?\p{Nd}{3}[ *\-.\)]*\p{Nd}{4}`,
+  // смайлики, теги, стрілки
+  EMOTICON,
+  String.raw`<[^>\s]+>`,
+  String.raw`[\-]+>|<[\-]+`,
+  // згадки, хештеги, пошта
+  `@${W}+`,
+  String.raw`#+${W}+(?:${W}|['\-])*${W}+`,
+  String.raw`(?:${W}|[.+\-]){1,64}@(?:${W}|-){1,63}\.(?:(?:${W}|-)\.?){1,251}(?:${W}|-)`,
+  // емодзі та прапори
+  String.raw`\S(?:[\u{1F3FB}-\u{1F3FF}]?(?:\u200D\S[\u{1F3FB}-\u{1F3FF}]?)+|[\u{1F3FB}-\u{1F3FF}])`,
+  String.raw`[\u{1F1E6}-\u{1F1FF}]{2}`,
+  // звичайні слова, числа, три крапки, все інше
+  String.raw`${LETTER}(?:${LETTER}|['\-_])+${LETTER}`,
+  String.raw`[+\-]?\p{Nd}+[,\/.:\-]\p{Nd}+[+\-]?`,
+  `${W}+`,
+  String.raw`\.(?:[^\S\r\n]*\.)+`,
+  String.raw`\S`
+].join('|'), 'giu');
+const HAS_EMOTICON = new RegExp(EMOTICON, 'iu');
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: '\u00A0', hearts: '\u2665' };
+const PUNCTUATION = '!"#$%&\'()*+,-./:;<=>?@[\\]^_\x60{|}~';
+
+function decodeEntity(match, hash, hex, body) {
+  if (!hash) return ENTITIES[body] ?? '';
+  const code = parseInt(body, hex ? 16 : 10);
+  return code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : '';
+}
+
+function tokenize(text) {
+  text = text.replace(/&(#?(x?))([^&;\s]+);/g, decodeEntity);
+  text = text.replace(/(?<![A-Za-z0-9_!@#$%&*])@(?:[A-Za-z0-9_]{15}(?!@)|[A-Za-z0-9_]{1,14}(?![A-Za-z0-9_]*@))/g, ' ');
+  text = text.replace(/([^\n])\1{2,}/gu, '$1$1$1');
+  return (text.match(TOKEN) || []).map(t => HAS_EMOTICON.test(t) ? t : t.toLowerCase());
+}
+
+function processTweet(tweet, stopwords) {
+  tweet = tweet.replace(/\$[\p{L}\p{N}_]*/gu, '')
+    .replace(/^RT\s+/, '')
+    .replace(/https?:\/\/[^\s]+/g, '')
+    .replace(/#/g, '');
+  return tokenize(tweet).filter(t => !stopwords.has(t) && !PUNCTUATION.includes(t)).map(stem);
+}
+
+// ---------- Класифікатор ----------
+
+function naiveBayesPredict(words, model) {
+  let p = model.logprior;
+  for (const word of words) {
+    if (Object.hasOwn(model.loglikelihood, word)) p += model.loglikelihood[word];
+  }
+  return p;
+}
+</script>
+
+<script>
+const EXAMPLES = [
+  'I am happy because I am learning :)',
+  'I am so sad, I missed my train :(',
+  'Thank you for the wonderful day, I love it',
+  'I miss you so much, I feel sick and tired',
+  'This phone is not good'
+];
+const $ = id => document.getElementById(id);
+let model = null;
+
+function classifyTweet() {
+  const words = processTweet($('tweetInput').value, model.stopwords);
+  const known = words.filter(word => Object.hasOwn(model.loglikelihood, word));
+  const result = $('result'), body = $('words').tBodies[0];
+  result.hidden = false;
+  body.replaceChildren();
+  $('words').hidden = words.length === 0;
+
+  for (const word of words) {
+    const row = body.insertRow();
+    row.insertCell().textContent = word;
+    row.insertCell().textContent = known.includes(word) ? model.loglikelihood[word].toFixed(2) : 'немає в словнику';
+  }
+
+  if (known.length === 0) {
+    result.className = '';
+    result.textContent = 'Тональність не визначено';
+    $('details').textContent = 'У тексті немає жодного слова зі словника моделі.';
+    return;
+  }
+  const p = naiveBayesPredict(words, model);
+  const positive = p > 0;
+  const probability = 1 / (1 + Math.exp(-p));
+  result.className = positive ? 'pos' : 'neg';
+  result.textContent = 'Тональність: ' + (positive ? 'позитивна' : 'негативна');
+  $('details').textContent = `Сума: ${p.toFixed(2)}, оцінка ймовірності позитивного класу: ${probability.toFixed(4)}`;
+}
+
+$('run').addEventListener('click', classifyTweet);
+for (const text of EXAMPLES) {
+  const button = document.createElement('button');
+  button.className = 'example';
+  button.textContent = text;
+  button.addEventListener('click', () => {
+    $('tweetInput').value = text;
+    if (model) classifyTweet();
+  });
+  $('examples').append(button);
+}
+
+fetch('naive_bayes_model.json')
+  .then(response => {
+    if (!response.ok) throw new Error(response.status);
+    return response.json();
+  })
+  .then(data => {
+    model = { ...data, stopwords: new Set(data.stopwords) };
+    $('run').disabled = false;
+  })
+  .catch(() => {
+    $('details').textContent = 'Не вдалося завантажити модель. Файл naive_bayes_model.json має лежати поруч зі сторінкою, а саму сторінку треба відкривати через сервер або GitHub Pages.';
+  });
+</script>
+</body>
+</html>
